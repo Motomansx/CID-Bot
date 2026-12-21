@@ -79,26 +79,32 @@ const TICKET_TYPES = {
     label: "General Report",
     office: "IOD"
   },
+
   "public-inquiry": {
     label: "Public Inquiry",
     office: "PRD"
   },
+
   "ban-request": {
     label: "Ban Request",
     office: "PRD"
   },
+
   "senior-leadership-report": {
     label: "Senior Leadership Report",
     office: "OSI"
   },
+
   "cid-agent-report": {
     label: "CID Agent Report",
     office: "CID HQ"
   },
+
   "sensitive-report": {
     label: "Sensitive Report",
     office: "OSI"
   },
+
   "background-check": {
     label: "Background Check Request",
     office: "OSI"
@@ -264,8 +270,30 @@ function isPRDStaff(member) {
   );
 }
 
+function canSeeTicket(member, ticket) {
+  if (isCIDHQ(member)) return true;
+
+  if (ticket.office === "IOD") {
+    return (
+      isIODLeadership(member) ||
+      hasRole(member, R.OCI_HICOM) ||
+      member.id === ticket.assigned_to ||
+      member.id === ticket.opener_id
+    );
+  }
+
+  if (ticket.office === "PRD") {
+    return (
+      isPRDStaff(member) ||
+      hasRole(member, R.OCI_HICOM) ||
+      member.id === ticket.opener_id
+    );
+  }
+
+  return member.id === ticket.opener_id;
+}
+
 function canManageTicket(member, ticket) {
-  // Full CID HQ administrative bypass.
   if (isCIDHQ(member)) return true;
 
   if (ticket.status !== "open") return false;
@@ -333,12 +361,19 @@ async function ticketCommandAccess(interaction) {
     interaction.user.id
   );
 
-  // CID HQ can manage open and closed tickets.
-  if (isCIDHQ(member)) {
-    return { ticket, member };
+  if (!canSeeTicket(member, ticket)) {
+    await interaction.reply({
+      content: "You are not authorized to access this ticket.",
+      flags: MessageFlags.Ephemeral
+    });
+
+    return null;
   }
 
-  if (ticket.status !== "open") {
+  if (
+    ticket.status !== "open" &&
+    !isCIDHQ(member)
+  ) {
     await interaction.reply({
       content: "This ticket is closed. Contact CID HQ for assistance.",
       flags: MessageFlags.Ephemeral
@@ -533,7 +568,6 @@ client.once(Events.ClientReady, async readyClient => {
 
 client.on(Events.InteractionCreate, async interaction => {
   try {
-    // Ticket selection menu.
     if (
       interaction.isStringSelectMenu() &&
       interaction.customId === "cid_ticket_create"
@@ -590,7 +624,7 @@ client.on(Events.InteractionCreate, async interaction => {
       });
     }
 
-    // All remaining commands require a registered ticket.
+    // REMAINING COMMANDS REQUIRE A REGISTERED TICKET
     const access = await ticketCommandAccess(interaction);
 
     if (!access) return;
@@ -606,21 +640,21 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       }
 
-      if (
-        ticket.claimed_by &&
-        ticket.claimed_by !== interaction.user.id
-      ) {
+      const result = await db.query(
+        `UPDATE cid_tickets
+         SET claimed_by = $1
+         WHERE channel_id = $2
+         AND (claimed_by IS NULL OR claimed_by = $1)
+         RETURNING claimed_by`,
+        [interaction.user.id, interaction.channelId]
+      );
+
+      if (!result.rowCount) {
         return interaction.reply({
           content: "This ticket has already been claimed.",
           flags: MessageFlags.Ephemeral
         });
       }
-
-      await db.query(
-        `UPDATE cid_tickets SET claimed_by = $1
-         WHERE channel_id = $2`,
-        [interaction.user.id, interaction.channelId]
-      );
 
       return interaction.reply(
         `Ticket claimed by ${interaction.user}.`
@@ -640,7 +674,8 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       await db.query(
-        `UPDATE cid_tickets SET claimed_by = NULL
+        `UPDATE cid_tickets
+         SET claimed_by = NULL
          WHERE channel_id = $1`,
         [interaction.channelId]
       );
@@ -683,7 +718,8 @@ client.on(Events.InteractionCreate, async interaction => {
       });
 
       await db.query(
-        `UPDATE cid_tickets SET assigned_to = $1
+        `UPDATE cid_tickets
+         SET assigned_to = $1
          WHERE channel_id = $2`,
         [user.id, interaction.channelId]
       );
@@ -751,7 +787,15 @@ client.on(Events.InteractionCreate, async interaction => {
         .toLowerCase()
         .replace(/[^a-z0-9-]/g, "-")
         .replace(/-+/g, "-")
+        .replace(/^-|-$/g, "")
         .slice(0, 90);
+
+      if (!name) {
+        return interaction.reply({
+          content: "Please provide a valid channel name.",
+          flags: MessageFlags.Ephemeral
+        });
+      }
 
       await interaction.channel.setName(name);
 
@@ -775,7 +819,7 @@ client.on(Events.InteractionCreate, async interaction => {
         ViewChannel: true,
         SendMessages: ticket.status === "open",
         ReadMessageHistory: true,
-        AttachFiles: ticket.status === "open'
+        AttachFiles: ticket.status === "open"
       });
 
       return interaction.reply(
