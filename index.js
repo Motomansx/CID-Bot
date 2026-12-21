@@ -1,4 +1,3 @@
-
 const {
   Client,
   GatewayIntentBits,
@@ -10,6 +9,7 @@ const {
   PermissionFlagsBits,
   ActionRowBuilder,
   StringSelectMenuBuilder,
+  EmbedBuilder,
   MessageFlags
 } = require("discord.js");
 
@@ -110,6 +110,27 @@ const TICKET_TYPES = {
     office: "OSI"
   }
 };
+
+// ==================================================
+// EMBED HELPERS
+// ==================================================
+
+const COLORS = {
+  CID: 0x1f2937,
+  SUCCESS: 0x15803d,
+  WARN: 0xb45309,
+  CLOSED: 0x991b1b
+};
+
+function makeEmbed({ title, description, color = COLORS.CID, fields = [], footer, timestamp = true }) {
+  const embed = new EmbedBuilder().setColor(color);
+  if (title) embed.setTitle(title);
+  if (description) embed.setDescription(description);
+  if (fields.length) embed.addFields(fields);
+  if (footer) embed.setFooter({ text: footer });
+  if (timestamp) embed.setTimestamp();
+  return embed;
+}
 
 // ==================================================
 // SLASH COMMANDS
@@ -403,10 +424,6 @@ async function createTicket(interaction, typeKey) {
     flags: MessageFlags.Ephemeral
   });
 
-  const guild = interaction.guild;
-  const categories = await getCategories(guild);
-  const category = categories[`${type.office} TICKETS`];
-
   const existing = await db.query(
     `SELECT id FROM cid_tickets
      WHERE opener_id = $1 AND status = 'open'`,
@@ -418,6 +435,10 @@ async function createTicket(interaction, typeKey) {
       "You already have two active tickets."
     );
   }
+
+  const guild = interaction.guild;
+  const categories = await getCategories(guild);
+  const category = categories[`${type.office} TICKETS`];
 
   const overwrites = [
     {
@@ -495,16 +516,22 @@ async function createTicket(interaction, typeKey) {
       ping += ` <@&${R.PRD_ONE}> <@&${R.PRD_TWO}> <@&${R.OCI_HICOM}>`;
     }
 
-    await channel.send({
-      content:
-        `${ping}\n\n` +
-        `**CID TICKET #${number}**\n` +
-        `**Type:** ${type.label}\n` +
-        `**Office:** ${type.office}\n` +
-        `**Opened by:** ${interaction.user}\n\n` +
+    const ticketEmbed = makeEmbed({
+      title: `CID Ticket #${number}`,
+      description:
         "Please provide relevant information and supporting evidence.\n\n" +
-        "An allegation does not establish guilt. All submissions must be handled impartially and confidentially.",
+        "*An allegation does not establish guilt. All submissions must be handled impartially and confidentially.*",
+      fields: [
+        { name: "Type", value: type.label, inline: true },
+        { name: "Office", value: type.office, inline: true },
+        { name: "Opened By", value: `${interaction.user}`, inline: true }
+      ],
+      footer: "US Army CID • Case Intake"
+    });
 
+    await channel.send({
+      content: ping,
+      embeds: [ticketEmbed],
       allowedMentions: {
         users: [interaction.user.id],
         roles: [
@@ -514,9 +541,16 @@ async function createTicket(interaction, typeKey) {
       }
     });
 
-    return interaction.editReply(
-      `Your ticket has been opened: ${channel}`
-    );
+    return interaction.editReply({
+      embeds: [
+        makeEmbed({
+          title: "Ticket Created",
+          description: `Your ticket has been opened: ${channel}`,
+          color: COLORS.SUCCESS,
+          timestamp: false
+        })
+      ]
+    });
 
   } catch (error) {
     if (channel) {
@@ -587,7 +621,14 @@ client.on(Events.InteractionCreate, async interaction => {
     // PING
     if (interaction.commandName === "ping") {
       return interaction.reply({
-        content: "CID Bot is operational. 🕵️",
+        embeds: [
+          makeEmbed({
+            title: "CID Bot Status",
+            description: "CID Bot is operational. 🕵️",
+            color: COLORS.SUCCESS,
+            timestamp: false
+          })
+        ],
         flags: MessageFlags.Ephemeral
       });
     }
@@ -615,11 +656,26 @@ client.on(Events.InteractionCreate, async interaction => {
       const row = new ActionRowBuilder()
         .addComponents(menu);
 
-      return interaction.reply({
-        content:
-          "**UNITED STATES ARMY | CRIMINAL INVESTIGATION DIVISION**\n\n" +
+      const panelEmbed = makeEmbed({
+        title: "UNITED STATES ARMY | CRIMINAL INVESTIGATION DIVISION",
+        description:
           "Welcome to the official CID ticket system.\n\n" +
-          "Select the appropriate service below to submit a report or request. Provide accurate information and supporting evidence. Submissions are handled confidentially.",
+          "Select the appropriate service below to submit a report or request. " +
+          "Provide accurate information and supporting evidence. Submissions are handled confidentially.",
+        fields: [
+          {
+            name: "Available Services",
+            value: Object.values(TICKET_TYPES)
+              .map(t => `• **${t.label}** — ${t.office}`)
+              .join("\n")
+          }
+        ],
+        footer: "CID Ticket Portal • Confidential",
+        timestamp: false
+      });
+
+      return interaction.reply({
+        embeds: [panelEmbed],
         components: [row]
       });
     }
@@ -656,9 +712,15 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       }
 
-      return interaction.reply(
-        `Ticket claimed by ${interaction.user}.`
-      );
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Ticket Claimed",
+            description: `Ticket claimed by ${interaction.user}.`,
+            color: COLORS.SUCCESS
+          })
+        ]
+      });
     }
 
     // UNCLAIM
@@ -680,7 +742,15 @@ client.on(Events.InteractionCreate, async interaction => {
         [interaction.channelId]
       );
 
-      return interaction.reply("Ticket claim removed.");
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Claim Removed",
+            description: `Ticket claim removed by ${interaction.user}.`,
+            color: COLORS.WARN
+          })
+        ]
+      });
     }
 
     // ASSIGN
@@ -724,9 +794,15 @@ client.on(Events.InteractionCreate, async interaction => {
         [user.id, interaction.channelId]
       );
 
-      return interaction.reply(
-        `Ticket assigned to ${user}.`
-      );
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Investigator Assigned",
+            description: `Ticket assigned to ${user} by ${interaction.user}.`,
+            color: COLORS.SUCCESS
+          })
+        ]
+      });
     }
 
     // CLOSE
@@ -768,9 +844,15 @@ client.on(Events.InteractionCreate, async interaction => {
         { SendMessages: false }
       );
 
-      return interaction.reply(
-        `Ticket closed by ${interaction.user}.`
-      );
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Ticket Closed",
+            description: `Ticket closed by ${interaction.user}.`,
+            color: COLORS.CLOSED
+          })
+        ]
+      });
     }
 
     // RENAME
@@ -799,9 +881,14 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await interaction.channel.setName(name);
 
-      return interaction.reply(
-        `Ticket renamed to **${name}**.`
-      );
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Ticket Renamed",
+            description: `Ticket renamed to **${name}**.`
+          })
+        ]
+      });
     }
 
     // ADD
@@ -822,9 +909,15 @@ client.on(Events.InteractionCreate, async interaction => {
         AttachFiles: ticket.status === "open"
       });
 
-      return interaction.reply(
-        `${user} has been added to this ticket.`
-      );
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Member Added",
+            description: `${user} has been added to this ticket.`,
+            color: COLORS.SUCCESS
+          })
+        ]
+      });
     }
 
     // REMOVE
@@ -854,9 +947,15 @@ client.on(Events.InteractionCreate, async interaction => {
 
       await interaction.channel.permissionOverwrites.delete(user.id);
 
-      return interaction.reply(
-        `${user} has been removed from this ticket.`
-      );
+      return interaction.reply({
+        embeds: [
+          makeEmbed({
+            title: "Member Removed",
+            description: `${user} has been removed from this ticket.`,
+            color: COLORS.WARN
+          })
+        ]
+      });
     }
 
   } catch (error) {
