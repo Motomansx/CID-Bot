@@ -122,7 +122,14 @@ const COLORS = {
   CLOSED: 0x991b1b
 };
 
-function makeEmbed({ title, description, color = COLORS.CID, fields = [], footer, timestamp = true }) {
+function makeEmbed({
+  title,
+  description,
+  color = COLORS.CID,
+  fields = [],
+  footer,
+  timestamp = true
+}) {
   const embed = new EmbedBuilder().setColor(color);
   if (title) embed.setTitle(title);
   if (description) embed.setDescription(description);
@@ -657,7 +664,7 @@ client.on(Events.InteractionCreate, async interaction => {
         .addComponents(menu);
 
       const panelEmbed = makeEmbed({
-        title: "UNITED STATES ARMY | CRIMINAL INVESTIGATION DIVISION",
+        title: "<:CID_4:1573192891600474182> UNITED STATES ARMY | CRIMINAL INVESTIGATION DIVISION",
         description:
           "Welcome to the official CID ticket system.\n\n" +
           "Select the appropriate service below to submit a report or request. " +
@@ -795,13 +802,19 @@ client.on(Events.InteractionCreate, async interaction => {
       );
 
       return interaction.reply({
+        content:
+          `**<:CID_L:1573189205356580915> | Assigned.**\n` +
+          `-# cc. <@${user.id}>`,
         embeds: [
           makeEmbed({
             title: "Investigator Assigned",
             description: `Ticket assigned to ${user} by ${interaction.user}.`,
             color: COLORS.SUCCESS
           })
-        ]
+        ],
+        allowedMentions: {
+          users: [user.id]
+        }
       });
     }
 
