@@ -9,6 +9,11 @@ const {
   PermissionFlagsBits,
   ActionRowBuilder,
   StringSelectMenuBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   EmbedBuilder,
   MessageFlags
 } = require("discord.js");
@@ -19,17 +24,14 @@ const { Pool } = require("pg");
 // CONFIGURATION
 // ==================================================
 
-if (!process.env.DISCORD_TOKEN) {
-  throw new Error("Missing DISCORD_TOKEN.");
+for (const key of ["DISCORD_TOKEN", "GUILD_ID", "DATABASE_URL"]) {
+  if (!process.env[key]) {
+    throw new Error(`Missing ${key}.`);
+  }
 }
 
-if (!process.env.GUILD_ID) {
-  throw new Error("Missing GUILD_ID.");
-}
-
-if (!process.env.DATABASE_URL) {
-  throw new Error("Missing DATABASE_URL.");
-}
+const PANEL_IMAGE_URL =
+  "https://cdn.discordapp.com/attachments/1573679774310735882/1585178196071026718/IMG_9968.png?ex=6b2cb7bd&is=6b2b663d&hm=f930b8cc0b4b1fca59ff264140330ff97ac27dc1e679c38f73ac051bbe83f9fb&";
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds]
@@ -58,7 +60,7 @@ const R = {
 };
 
 // ==================================================
-// CATEGORIES
+// CATEGORIES & TICKET TYPES
 // ==================================================
 
 const CATEGORY_NAMES = [
@@ -70,53 +72,22 @@ const CATEGORY_NAMES = [
   "CLOSED TICKETS"
 ];
 
-// ==================================================
-// TICKET TYPES
-// ==================================================
-
 const TICKET_TYPES = {
-  "general-report": {
-    label: "General Report",
-    office: "IOD"
-  },
-
-  "public-inquiry": {
-    label: "Public Inquiry",
-    office: "PRD"
-  },
-
-  "ban-request": {
-    label: "Ban Request",
-    office: "PRD"
-  },
-
-  "senior-leadership-report": {
-    label: "Senior Leadership Report",
-    office: "OSI"
-  },
-
-  "cid-agent-report": {
-    label: "CID Agent Report",
-    office: "CID HQ"
-  },
-
-  "sensitive-report": {
-    label: "Sensitive Report",
-    office: "OSI"
-  },
-
-  "background-check": {
-    label: "Background Check Request",
-    office: "OSI"
-  }
+  "general-report": { label: "General Report", office: "IOD" },
+  "public-inquiry": { label: "Public Inquiry", office: "PRD" },
+  "ban-request": { label: "Ban Request", office: "PRD" },
+  "senior-leadership-report": { label: "Senior Leadership Report", office: "OSI" },
+  "cid-agent-report": { label: "CID Agent Report", office: "CID HQ" },
+  "sensitive-report": { label: "Sensitive Report", office: "OSI" },
+  "background-check": { label: "Background Check Request", office: "OSI" }
 };
 
 // ==================================================
-// EMBED HELPERS
+// EMBEDS & COMPONENTS
 // ==================================================
 
 const COLORS = {
-  CID: 0x1f2937,
+  DARK: 0x000000,
   SUCCESS: 0x15803d,
   WARN: 0xb45309,
   CLOSED: 0x991b1b
@@ -125,9 +96,10 @@ const COLORS = {
 function makeEmbed({
   title,
   description,
-  color = COLORS.CID,
+  color = COLORS.DARK,
   fields = [],
   footer,
+  image,
   timestamp = true
 }) {
   const embed = new EmbedBuilder().setColor(color);
@@ -135,71 +107,84 @@ function makeEmbed({
   if (description) embed.setDescription(description);
   if (fields.length) embed.addFields(fields);
   if (footer) embed.setFooter({ text: footer });
+  if (image) embed.setImage(image);
   if (timestamp) embed.setTimestamp();
   return embed;
 }
 
+function buildTicketActionRows() {
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("cid_ticket_close")
+      .setLabel("Close")
+      .setEmoji("🔒")
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId("cid_ticket_close_reason")
+      .setLabel("Close With Reason")
+      .setEmoji("🔒")
+      .setStyle(ButtonStyle.Danger)
+  );
+
+  const row2 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("cid_ticket_claim")
+      .setLabel("Claim")
+      .setEmoji("🙋")
+      .setStyle(ButtonStyle.Success)
+  );
+
+  return [row1, row2];
+}
+
 // ==================================================
-// SLASH COMMANDS
+// SLASH COMMANDS (SINGLE SOURCE OF TRUTH)
 // ==================================================
 
 const commands = [
   new SlashCommandBuilder()
     .setName("ping")
     .setDescription("Check whether CID Bot is operational."),
-
   new SlashCommandBuilder()
     .setName("panel")
     .setDescription("Post the CID ticket panel."),
-
   new SlashCommandBuilder()
     .setName("claim")
     .setDescription("Claim the current ticket."),
-
   new SlashCommandBuilder()
     .setName("unclaim")
     .setDescription("Remove your ticket claim."),
-
   new SlashCommandBuilder()
     .setName("assign")
     .setDescription("Assign an investigator to the ticket.")
-    .addUserOption(option =>
-      option.setName("user")
-        .setDescription("Investigator to assign.")
-        .setRequired(true)
+    .addUserOption(o =>
+      o.setName("user").setDescription("Investigator to assign.").setRequired(true)
     ),
-
   new SlashCommandBuilder()
     .setName("close")
-    .setDescription("Close the current ticket."),
-
+    .setDescription("Close the current ticket.")
+    .addStringOption(o =>
+      o.setName("reason").setDescription("Optional close reason.").setRequired(false)
+    ),
   new SlashCommandBuilder()
     .setName("rename")
     .setDescription("Rename the current ticket.")
-    .addStringOption(option =>
-      option.setName("name")
-        .setDescription("New channel name.")
-        .setRequired(true)
+    .addStringOption(o =>
+      o.setName("name").setDescription("New channel name.").setRequired(true)
     ),
-
   new SlashCommandBuilder()
     .setName("add")
     .setDescription("Add a member to the ticket.")
-    .addUserOption(option =>
-      option.setName("user")
-        .setDescription("Member to add.")
-        .setRequired(true)
+    .addUserOption(o =>
+      o.setName("user").setDescription("Member to add.").setRequired(true)
     ),
-
   new SlashCommandBuilder()
     .setName("remove")
     .setDescription("Remove a member from the ticket.")
-    .addUserOption(option =>
-      option.setName("user")
-        .setDescription("Member to remove.")
-        .setRequired(true)
+    .addUserOption(o =>
+      o.setName("user").setDescription("Member to remove.").setRequired(true)
     )
-].map(command => command.toJSON());
+].map(c => c.toJSON());
 
 // ==================================================
 // DATABASE
@@ -215,6 +200,7 @@ async function initializeDatabase() {
       ticket_type TEXT NOT NULL,
       assigned_to TEXT,
       claimed_by TEXT,
+      close_reason TEXT,
       status TEXT NOT NULL DEFAULT 'open',
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       closed_at TIMESTAMP
@@ -223,22 +209,12 @@ async function initializeDatabase() {
 
   await db.query(`
     ALTER TABLE cid_tickets
-    ADD COLUMN IF NOT EXISTS assigned_to TEXT
-  `);
-
-  await db.query(`
-    ALTER TABLE cid_tickets
-    ADD COLUMN IF NOT EXISTS claimed_by TEXT
-  `);
-
-  await db.query(`
-    ALTER TABLE cid_tickets
-    ADD COLUMN IF NOT EXISTS closed_at TIMESTAMP
+    ADD COLUMN IF NOT EXISTS close_reason TEXT
   `);
 }
 
 // ==================================================
-// AUTOMATIC CATEGORY CREATION
+// CATEGORIES & PERMISSIONS
 // ==================================================
 
 async function getCategories(guild) {
@@ -246,9 +222,7 @@ async function getCategories(guild) {
 
   for (const name of CATEGORY_NAMES) {
     let category = guild.channels.cache.find(
-      channel =>
-        channel.type === ChannelType.GuildCategory &&
-        channel.name === name
+      ch => ch.type === ChannelType.GuildCategory && ch.name === name
     );
 
     if (!category) {
@@ -262,8 +236,6 @@ async function getCategories(guild) {
           }
         ]
       });
-
-      console.log(`Created category: ${name}`);
     }
 
     categories[name] = category;
@@ -272,145 +244,171 @@ async function getCategories(guild) {
   return categories;
 }
 
-// ==================================================
-// PERMISSION HELPERS
-// ==================================================
+const hasRole = (member, roleId) => member.roles.cache.has(roleId);
+const isCIDHQ = member => hasRole(member, R.CID_HQ);
+const isIODLeadership = member => hasRole(member, R.IOD_DC) || hasRole(member, R.IOD_STAFF);
+const isPRDStaff = member => hasRole(member, R.PRD_ONE) || hasRole(member, R.PRD_TWO);
 
-function hasRole(member, roleId) {
-  return member.roles.cache.has(roleId);
+function getOfficeRoles(office) {
+  if (office === "IOD") return [R.IOD_DC, R.IOD_STAFF, R.OCI_HICOM];
+  if (office === "PRD") return [R.PRD_ONE, R.PRD_TWO];
+  return [];
 }
 
-function isCIDHQ(member) {
-  return hasRole(member, R.CID_HQ);
+function getTicketPing(office) {
+  if (office === "PRD") {
+    return `<@&${R.PRD_ONE}> <@&${R.PRD_TWO}>`;
+  }
+  if (office === "IOD") {
+    return `<@&${R.CID_HQ}> <@&${R.IOD_STAFF}> <@&${R.OCI_HICOM}>`;
+  }
+  return `<@&${R.CID_HQ}>`;
 }
 
-function isIODLeadership(member) {
-  return (
-    hasRole(member, R.IOD_DC) ||
-    hasRole(member, R.IOD_STAFF)
-  );
-}
-
-function isPRDStaff(member) {
-  return (
-    hasRole(member, R.PRD_ONE) ||
-    hasRole(member, R.PRD_TWO)
-  );
+function getAllowedMentionRoles(office) {
+  if (office === "PRD") {
+    return [R.PRD_ONE, R.PRD_TWO];
+  }
+  return [R.CID_HQ, ...getOfficeRoles(office)];
 }
 
 function canSeeTicket(member, ticket) {
   if (isCIDHQ(member)) return true;
-
-  if (ticket.office === "IOD") {
-    return (
-      isIODLeadership(member) ||
-      hasRole(member, R.OCI_HICOM) ||
-      member.id === ticket.assigned_to ||
-      member.id === ticket.opener_id
-    );
-  }
-
-  if (ticket.office === "PRD") {
-    return (
-      isPRDStaff(member) ||
-      hasRole(member, R.OCI_HICOM) ||
-      member.id === ticket.opener_id
-    );
-  }
-
-  return member.id === ticket.opener_id;
+  if (member.id === ticket.opener_id || member.id === ticket.assigned_to) return true;
+  if (ticket.office === "IOD") return isIODLeadership(member) || hasRole(member, R.OCI_HICOM);
+  if (ticket.office === "PRD") return isPRDStaff(member);
+  return false;
 }
 
 function canManageTicket(member, ticket) {
   if (isCIDHQ(member)) return true;
-
   if (ticket.status !== "open") return false;
-
-  if (ticket.office === "IOD") {
-    return (
-      isIODLeadership(member) ||
-      member.id === ticket.assigned_to
-    );
-  }
-
-  if (ticket.office === "PRD") {
-    return isPRDStaff(member);
-  }
-
+  if (ticket.office === "IOD") return isIODLeadership(member) || member.id === ticket.assigned_to;
+  if (ticket.office === "PRD") return isPRDStaff(member);
   return false;
 }
 
-function getOfficeRoles(office) {
-  if (office === "IOD") {
-    return [
-      R.IOD_DC,
-      R.IOD_STAFF,
-      R.OCI_HICOM
-    ];
-  }
-
-  if (office === "PRD") {
-    return [
-      R.PRD_ONE,
-      R.PRD_TWO,
-      R.OCI_HICOM
-    ];
-  }
-
-  return [];
-}
-
-// ==================================================
-// DATABASE TICKET LOOKUP
-// ==================================================
-
 async function getTicket(channelId) {
-  const result = await db.query(
-    "SELECT * FROM cid_tickets WHERE channel_id = $1",
-    [channelId]
-  );
-
-  return result.rows[0] || null;
+  const res = await db.query("SELECT * FROM cid_tickets WHERE channel_id = $1", [channelId]);
+  return res.rows[0] || null;
 }
 
-async function ticketCommandAccess(interaction) {
+async function resolveTicketContext(interaction, { requireOpenForNonHQ = true } = {}) {
   const ticket = await getTicket(interaction.channelId);
-
   if (!ticket) {
     await interaction.reply({
       content: "This channel is not a registered CID ticket.",
       flags: MessageFlags.Ephemeral
     });
-
     return null;
   }
 
-  const member = await interaction.guild.members.fetch(
-    interaction.user.id
-  );
-
+  const member = await interaction.guild.members.fetch(interaction.user.id);
   if (!canSeeTicket(member, ticket)) {
     await interaction.reply({
       content: "You are not authorized to access this ticket.",
       flags: MessageFlags.Ephemeral
     });
-
     return null;
   }
 
-  if (
-    ticket.status !== "open" &&
-    !isCIDHQ(member)
-  ) {
+  if (requireOpenForNonHQ && ticket.status !== "open" && !isCIDHQ(member)) {
     await interaction.reply({
       content: "This ticket is closed. Contact CID HQ for assistance.",
       flags: MessageFlags.Ephemeral
     });
-
     return null;
   }
 
   return { ticket, member };
+}
+
+// ==================================================
+// SHARED TICKET ACTIONS (COMMANDS + BUTTONS + MODAL)
+// ==================================================
+
+async function claimTicket(interaction, member, ticket) {
+  if (!canManageTicket(member, ticket)) {
+    return interaction.reply({
+      content: "You are not authorized to claim this ticket.",
+      flags: MessageFlags.Ephemeral
+    });
+  }
+
+  const res = await db.query(
+    `UPDATE cid_tickets
+     SET claimed_by = $1
+     WHERE channel_id = $2 AND (claimed_by IS NULL OR claimed_by = $1)
+     RETURNING claimed_by`,
+    [interaction.user.id, interaction.channelId]
+  );
+
+  if (!res.rowCount) {
+    return interaction.reply({
+      content: "This ticket has already been claimed.",
+      flags: MessageFlags.Ephemeral
+    });
+  }
+
+  return interaction.reply({
+    embeds: [
+      makeEmbed({
+        title: "Ticket Claimed",
+        description: `Ticket claimed by ${interaction.user}.`,
+        color: COLORS.SUCCESS
+      })
+    ]
+  });
+}
+
+async function closeTicket(interaction, member, ticket, reason = null) {
+  if (!canManageTicket(member, ticket)) {
+    return interaction.reply({
+      content: "You are not authorized to close this ticket.",
+      flags: MessageFlags.Ephemeral
+    });
+  }
+
+  if (ticket.status === "closed") {
+    return interaction.reply({
+      content: "This ticket is already closed.",
+      flags: MessageFlags.Ephemeral
+    });
+  }
+
+  await db.query(
+    `UPDATE cid_tickets
+     SET status = 'closed',
+         close_reason = $2,
+         closed_at = CURRENT_TIMESTAMP
+     WHERE channel_id = $1`,
+    [interaction.channelId, reason]
+  );
+
+  const channel = interaction.channel;
+  const nextName = channel.name.startsWith("closed-")
+    ? channel.name
+    : `closed-${channel.name}`.slice(0, 100);
+
+  await channel.setName(nextName);
+
+  const categories = await getCategories(interaction.guild);
+  await channel.setParent(categories["CLOSED TICKETS"].id);
+  await channel.permissionOverwrites.edit(ticket.opener_id, { SendMessages: false });
+
+  const fields = [{ name: "Closed By", value: `${interaction.user}`, inline: true }];
+  if (reason) fields.push({ name: "Reason", value: reason, inline: false });
+
+  return interaction.reply({
+    embeds: [
+      makeEmbed({
+        title: "Ticket Closed",
+        description: "This ticket has been archived to **CLOSED TICKETS**.",
+        fields,
+        color: COLORS.CLOSED
+      })
+    ]
+  });
 }
 
 // ==================================================
@@ -419,28 +417,19 @@ async function ticketCommandAccess(interaction) {
 
 async function createTicket(interaction, typeKey) {
   const type = TICKET_TYPES[typeKey];
-
   if (!type) {
-    return interaction.reply({
-      content: "Invalid ticket type.",
-      flags: MessageFlags.Ephemeral
-    });
+    return interaction.reply({ content: "Invalid ticket type.", flags: MessageFlags.Ephemeral });
   }
 
-  await interaction.deferReply({
-    flags: MessageFlags.Ephemeral
-  });
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   const existing = await db.query(
-    `SELECT id FROM cid_tickets
-     WHERE opener_id = $1 AND status = 'open'`,
+    `SELECT id FROM cid_tickets WHERE opener_id = $1 AND status = 'open'`,
     [interaction.user.id]
   );
 
   if (existing.rows.length >= 2) {
-    return interaction.editReply(
-      "You already have two active tickets."
-    );
+    return interaction.editReply("You already have two active tickets.");
   }
 
   const guild = interaction.guild;
@@ -448,10 +437,7 @@ async function createTicket(interaction, typeKey) {
   const category = categories[`${type.office} TICKETS`];
 
   const overwrites = [
-    {
-      id: guild.roles.everyone.id,
-      deny: [PermissionFlagsBits.ViewChannel]
-    },
+    { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
     {
       id: interaction.user.id,
       allow: [
@@ -487,7 +473,6 @@ async function createTicket(interaction, typeKey) {
   }
 
   let channel;
-
   try {
     channel = await guild.channels.create({
       name: "ticket-pending",
@@ -496,32 +481,15 @@ async function createTicket(interaction, typeKey) {
       permissionOverwrites: overwrites
     });
 
-    const result = await db.query(
-      `INSERT INTO cid_tickets
-       (channel_id, opener_id, office, ticket_type)
+    const inserted = await db.query(
+      `INSERT INTO cid_tickets (channel_id, opener_id, office, ticket_type)
        VALUES ($1, $2, $3, $4)
        RETURNING id`,
-      [
-        channel.id,
-        interaction.user.id,
-        type.office,
-        type.label
-      ]
+      [channel.id, interaction.user.id, type.office, type.label]
     );
 
-    const number = String(result.rows[0].id).padStart(4, "0");
-
+    const number = String(inserted.rows[0].id).padStart(4, "0");
     await channel.setName(`ticket-${number}`);
-
-    let ping = `<@&${R.CID_HQ}>`;
-
-    if (type.office === "IOD") {
-      ping += ` <@&${R.IOD_STAFF}> <@&${R.OCI_HICOM}>`;
-    }
-
-    if (type.office === "PRD") {
-      ping += ` <@&${R.PRD_ONE}> <@&${R.PRD_TWO}> <@&${R.OCI_HICOM}>`;
-    }
 
     const ticketEmbed = makeEmbed({
       title: `CID Ticket #${number}`,
@@ -537,14 +505,12 @@ async function createTicket(interaction, typeKey) {
     });
 
     await channel.send({
-      content: ping,
+      content: getTicketPing(type.office),
       embeds: [ticketEmbed],
+      components: buildTicketActionRows(),
       allowedMentions: {
         users: [interaction.user.id],
-        roles: [
-          R.CID_HQ,
-          ...getOfficeRoles(type.office)
-        ]
+        roles: getAllowedMentionRoles(type.office)
       }
     });
 
@@ -558,13 +524,9 @@ async function createTicket(interaction, typeKey) {
         })
       ]
     });
-
-  } catch (error) {
-    if (channel) {
-      await channel.delete().catch(() => {});
-    }
-
-    throw error;
+  } catch (err) {
+    if (channel) await channel.delete().catch(() => {});
+    throw err;
   }
 }
 
@@ -578,14 +540,9 @@ client.once(Events.ClientReady, async readyClient => {
   try {
     await initializeDatabase();
 
-    const rest = new REST({ version: "10" })
-      .setToken(process.env.DISCORD_TOKEN);
-
+    const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
     await rest.put(
-      Routes.applicationGuildCommands(
-        readyClient.user.id,
-        process.env.GUILD_ID
-      ),
+      Routes.applicationGuildCommands(readyClient.user.id, process.env.GUILD_ID),
       { body: commands }
     );
 
@@ -593,13 +550,9 @@ client.once(Events.ClientReady, async readyClient => {
       await getCategories(guild);
     }
 
-    console.log("CID database initialized.");
-    console.log("CID categories checked.");
-    console.log("CID commands registered.");
-    console.log("CID HQ administrator access enabled.");
-
-  } catch (error) {
-    console.error("Startup error:", error);
+    console.log("CID bot ready (DB, categories, single command set synced).");
+  } catch (err) {
+    console.error("Startup error:", err);
   }
 });
 
@@ -609,23 +562,64 @@ client.once(Events.ClientReady, async readyClient => {
 
 client.on(Events.InteractionCreate, async interaction => {
   try {
-    if (
-      interaction.isStringSelectMenu() &&
-      interaction.customId === "cid_ticket_create"
-    ) {
-      return createTicket(
-        interaction,
-        interaction.values[0]
-      );
+    // Select menu: open ticket
+    if (interaction.isStringSelectMenu() && interaction.customId === "cid_ticket_create") {
+      return createTicket(interaction, interaction.values[0]);
+    }
+
+    // Buttons: Claim / Close / Close With Reason
+    if (interaction.isButton()) {
+      if (interaction.customId === "cid_ticket_claim") {
+        const ctx = await resolveTicketContext(interaction);
+        if (!ctx) return;
+        return claimTicket(interaction, ctx.member, ctx.ticket);
+      }
+
+      if (interaction.customId === "cid_ticket_close") {
+        const ctx = await resolveTicketContext(interaction);
+        if (!ctx) return;
+        return closeTicket(interaction, ctx.member, ctx.ticket, null);
+      }
+
+      if (interaction.customId === "cid_ticket_close_reason") {
+        const ctx = await resolveTicketContext(interaction);
+        if (!ctx) return;
+
+        if (!canManageTicket(ctx.member, ctx.ticket)) {
+          return interaction.reply({
+            content: "You are not authorized to close this ticket.",
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        const modal = new ModalBuilder()
+          .setCustomId("cid_close_reason_modal")
+          .setTitle("Close Ticket With Reason");
+
+        const reasonInput = new TextInputBuilder()
+          .setCustomId("close_reason_input")
+          .setLabel("Reason for closing")
+          .setStyle(TextInputStyle.Paragraph)
+          .setRequired(true)
+          .setMaxLength(500);
+
+        modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
+        return interaction.showModal(modal);
+      }
+    }
+
+    // Modal submit: Close With Reason
+    if (interaction.isModalSubmit() && interaction.customId === "cid_close_reason_modal") {
+      const ctx = await resolveTicketContext(interaction);
+      if (!ctx) return;
+      const reason = interaction.fields.getTextInputValue("close_reason_input").trim();
+      return closeTicket(interaction, ctx.member, ctx.ticket, reason);
     }
 
     if (!interaction.isChatInputCommand()) return;
 
-    const member = await interaction.guild.members.fetch(
-      interaction.user.id
-    );
+    const member = await interaction.guild.members.fetch(interaction.user.id);
 
-    // PING
     if (interaction.commandName === "ping") {
       return interaction.reply({
         embeds: [
@@ -640,7 +634,6 @@ client.on(Events.InteractionCreate, async interaction => {
       });
     }
 
-    // PANEL
     if (interaction.commandName === "panel") {
       if (!isCIDHQ(member)) {
         return interaction.reply({
@@ -660,9 +653,6 @@ client.on(Events.InteractionCreate, async interaction => {
           }))
         );
 
-      const row = new ActionRowBuilder()
-        .addComponents(menu);
-
       const panelEmbed = makeEmbed({
         title: "<:CID_4:1573192891600474182> UNITED STATES ARMY | CRIMINAL INVESTIGATION DIVISION",
         description:
@@ -677,77 +667,37 @@ client.on(Events.InteractionCreate, async interaction => {
               .join("\n")
           }
         ],
+        image: PANEL_IMAGE_URL,
         footer: "CID Ticket Portal • Confidential",
         timestamp: false
       });
 
       return interaction.reply({
         embeds: [panelEmbed],
-        components: [row]
+        components: [new ActionRowBuilder().addComponents(menu)]
       });
     }
 
-    // REMAINING COMMANDS REQUIRE A REGISTERED TICKET
-    const access = await ticketCommandAccess(interaction);
+    // Ticket-scoped slash commands
+    const ctx = await resolveTicketContext(interaction);
+    if (!ctx) return;
+    const { ticket } = ctx;
 
-    if (!access) return;
-
-    const { ticket } = access;
-
-    // CLAIM
     if (interaction.commandName === "claim") {
-      if (!canManageTicket(member, ticket)) {
-        return interaction.reply({
-          content: "You are not authorized to claim this ticket.",
-          flags: MessageFlags.Ephemeral
-        });
-      }
-
-      const result = await db.query(
-        `UPDATE cid_tickets
-         SET claimed_by = $1
-         WHERE channel_id = $2
-         AND (claimed_by IS NULL OR claimed_by = $1)
-         RETURNING claimed_by`,
-        [interaction.user.id, interaction.channelId]
-      );
-
-      if (!result.rowCount) {
-        return interaction.reply({
-          content: "This ticket has already been claimed.",
-          flags: MessageFlags.Ephemeral
-        });
-      }
-
-      return interaction.reply({
-        embeds: [
-          makeEmbed({
-            title: "Ticket Claimed",
-            description: `Ticket claimed by ${interaction.user}.`,
-            color: COLORS.SUCCESS
-          })
-        ]
-      });
+      return claimTicket(interaction, member, ticket);
     }
 
-    // UNCLAIM
     if (interaction.commandName === "unclaim") {
-      if (
-        !isCIDHQ(member) &&
-        ticket.claimed_by !== interaction.user.id
-      ) {
+      if (!isCIDHQ(member) && ticket.claimed_by !== interaction.user.id) {
         return interaction.reply({
           content: "You can only remove your own claim.",
           flags: MessageFlags.Ephemeral
         });
       }
 
-      await db.query(
-        `UPDATE cid_tickets
-         SET claimed_by = NULL
-         WHERE channel_id = $1`,
-        [interaction.channelId]
-      );
+      await db.query("UPDATE cid_tickets SET claimed_by = NULL WHERE channel_id = $1", [
+        interaction.channelId
+      ]);
 
       return interaction.reply({
         embeds: [
@@ -760,12 +710,8 @@ client.on(Events.InteractionCreate, async interaction => {
       });
     }
 
-    // ASSIGN
     if (interaction.commandName === "assign") {
-      if (
-        !isCIDHQ(member) &&
-        !(ticket.office === "IOD" && isIODLeadership(member))
-      ) {
+      if (!isCIDHQ(member) && !(ticket.office === "IOD" && isIODLeadership(member))) {
         return interaction.reply({
           content: "You are not authorized to assign this ticket.",
           flags: MessageFlags.Ephemeral
@@ -794,81 +740,22 @@ client.on(Events.InteractionCreate, async interaction => {
         AttachFiles: true
       });
 
-      await db.query(
-        `UPDATE cid_tickets
-         SET assigned_to = $1
-         WHERE channel_id = $2`,
-        [user.id, interaction.channelId]
-      );
+      await db.query("UPDATE cid_tickets SET assigned_to = $1 WHERE channel_id = $2", [
+        user.id,
+        interaction.channelId
+      ]);
 
       return interaction.reply({
-        content:
-          `**<:CID_L:1573189205356580915> | Assigned.**\n` +
-          `-# cc. <@${user.id}>`,
-        embeds: [
-          makeEmbed({
-            title: "Investigator Assigned",
-            description: `Ticket assigned to ${user} by ${interaction.user}.`,
-            color: COLORS.SUCCESS
-          })
-        ],
-        allowedMentions: {
-          users: [user.id]
-        }
+        content: `**<:CID_L:1573189205356580915> | Assigned.**\n-# cc. <@${user.id}>`,
+        allowedMentions: { users: [user.id] }
       });
     }
 
-    // CLOSE
     if (interaction.commandName === "close") {
-      if (!canManageTicket(member, ticket)) {
-        return interaction.reply({
-          content: "You are not authorized to close this ticket.",
-          flags: MessageFlags.Ephemeral
-        });
-      }
-
-      if (ticket.status === "closed") {
-        return interaction.reply({
-          content: "This ticket is already closed.",
-          flags: MessageFlags.Ephemeral
-        });
-      }
-
-      await db.query(
-        `UPDATE cid_tickets
-         SET status = 'closed',
-             closed_at = CURRENT_TIMESTAMP
-         WHERE channel_id = $1`,
-        [interaction.channelId]
-      );
-
-      await interaction.channel.setName(
-        `closed-${interaction.channel.name}`.slice(0, 100)
-      );
-
-      const categories = await getCategories(interaction.guild);
-
-      await interaction.channel.setParent(
-        categories["CLOSED TICKETS"].id
-      );
-
-      await interaction.channel.permissionOverwrites.edit(
-        ticket.opener_id,
-        { SendMessages: false }
-      );
-
-      return interaction.reply({
-        embeds: [
-          makeEmbed({
-            title: "Ticket Closed",
-            description: `Ticket closed by ${interaction.user}.`,
-            color: COLORS.CLOSED
-          })
-        ]
-      });
+      const reason = interaction.options.getString("reason")?.trim() || null;
+      return closeTicket(interaction, member, ticket, reason);
     }
 
-    // RENAME
     if (interaction.commandName === "rename") {
       if (!canManageTicket(member, ticket)) {
         return interaction.reply({
@@ -893,18 +780,11 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       await interaction.channel.setName(name);
-
       return interaction.reply({
-        embeds: [
-          makeEmbed({
-            title: "Ticket Renamed",
-            description: `Ticket renamed to **${name}**.`
-          })
-        ]
+        embeds: [makeEmbed({ title: "Ticket Renamed", description: `Ticket renamed to **${name}**.` })]
       });
     }
 
-    // ADD
     if (interaction.commandName === "add") {
       if (!canManageTicket(member, ticket)) {
         return interaction.reply({
@@ -914,7 +794,6 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const user = interaction.options.getUser("user");
-
       await interaction.channel.permissionOverwrites.edit(user.id, {
         ViewChannel: true,
         SendMessages: ticket.status === "open",
@@ -933,7 +812,6 @@ client.on(Events.InteractionCreate, async interaction => {
       });
     }
 
-    // REMOVE
     if (interaction.commandName === "remove") {
       if (!canManageTicket(member, ticket)) {
         return interaction.reply({
@@ -943,14 +821,12 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       const user = interaction.options.getUser("user");
-
       if (user.id === ticket.opener_id) {
         return interaction.reply({
           content: "You cannot remove the ticket opener.",
           flags: MessageFlags.Ephemeral
         });
       }
-
       if (user.id === interaction.client.user.id) {
         return interaction.reply({
           content: "The bot cannot remove itself.",
@@ -959,7 +835,6 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       await interaction.channel.permissionOverwrites.delete(user.id);
-
       return interaction.reply({
         embeds: [
           makeEmbed({
@@ -970,20 +845,19 @@ client.on(Events.InteractionCreate, async interaction => {
         ]
       });
     }
+  } catch (err) {
+    console.error("Interaction error:", err);
 
-  } catch (error) {
-    console.error("Interaction error:", error);
-
-    const response = {
+    const payload = {
       content: "An error occurred. Please contact CID HQ.",
       flags: MessageFlags.Ephemeral
     };
 
     if (interaction.isRepliable()) {
       if (interaction.replied || interaction.deferred) {
-        await interaction.followUp(response).catch(() => {});
+        await interaction.followUp(payload).catch(() => {});
       } else {
-        await interaction.reply(response).catch(() => {});
+        await interaction.reply(payload).catch(() => {});
       }
     }
   }
