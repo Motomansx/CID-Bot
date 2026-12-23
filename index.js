@@ -99,6 +99,7 @@ function makeEmbed({
   color = COLORS.DARK,
   fields = [],
   footer,
+  thumbnail,
   image,
   timestamp = true
 }) {
@@ -107,6 +108,7 @@ function makeEmbed({
   if (description) embed.setDescription(description);
   if (fields.length) embed.addFields(fields);
   if (footer) embed.setFooter({ text: footer });
+  if (thumbnail) embed.setThumbnail(thumbnail);
   if (image) embed.setImage(image);
   if (timestamp) embed.setTimestamp();
   return embed;
@@ -541,6 +543,13 @@ client.once(Events.ClientReady, async readyClient => {
     await initializeDatabase();
 
     const rest = new REST({ version: "10" }).setToken(process.env.DISCORD_TOKEN);
+
+    // Clear stale global slash commands so duplicates don't show up
+    await rest.put(
+      Routes.applicationCommands(readyClient.user.id),
+      { body: [] }
+    );
+
     await rest.put(
       Routes.applicationGuildCommands(readyClient.user.id, process.env.GUILD_ID),
       { body: commands }
@@ -550,7 +559,7 @@ client.once(Events.ClientReady, async readyClient => {
       await getCategories(guild);
     }
 
-    console.log("CID bot ready (DB, categories, single command set synced).");
+    console.log("CID bot ready (global duplicates cleared, guild commands synced).");
   } catch (err) {
     console.error("Startup error:", err);
   }
@@ -649,7 +658,7 @@ client.on(Events.InteractionCreate, async interaction => {
           Object.entries(TICKET_TYPES).map(([key, value]) => ({
             label: value.label,
             value: key,
-            description: `Submit a request to ${value.office}.`
+            description: "Submit a CID ticket."
           }))
         );
 
@@ -663,11 +672,11 @@ client.on(Events.InteractionCreate, async interaction => {
           {
             name: "Available Services",
             value: Object.values(TICKET_TYPES)
-              .map(t => `• **${t.label}** — ${t.office}`)
+              .map(t => `• **${t.label}**`)
               .join("\n")
           }
         ],
-        image: PANEL_IMAGE_URL,
+        thumbnail: PANEL_IMAGE_URL,
         footer: "CID Ticket Portal • Confidential",
         timestamp: false
       });
