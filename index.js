@@ -33,6 +33,9 @@ for (const key of ["DISCORD_TOKEN", "GUILD_ID", "DATABASE_URL"]) {
 const PANEL_IMAGE_URL =
   "https://cdn.discordapp.com/attachments/1573679774310735882/1585178196071026718/IMG_9968.png?ex=6b2cb7bd&is=6b2b663d&hm=f930b8cc0b4b1fca59ff264140330ff97ac27dc1e679c38f73ac051bbe83f9fb&";
 
+const MONITOR_CHANNEL_ID = process.env.MONITOR_CHANNEL_ID || null;
+const MONITOR_POLL_MS = 3 * 60 * 1000;
+
 const client = new Client({
   intents: [GatewayIntentBits.Guilds]
 });
@@ -185,6 +188,35 @@ const commands = [
     .setDescription("Remove a member from the ticket.")
     .addUserOption(o =>
       o.setName("user").setDescription("Member to remove.").setRequired(true)
+    ),
+  new SlashCommandBuilder()
+    .setName("monitor")
+    .setDescription("Manage Roblox group monitoring.")
+    .addSubcommand(sub =>
+      sub
+        .setName("add")
+        .setDescription("Add a Roblox group ID to monitor.")
+        .addStringOption(o =>
+          o.setName("group_id").setDescription("Roblox group ID.").setRequired(true)
+        )
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName("remove")
+        .setDescription("Remove a Roblox group ID from monitoring.")
+        .addStringOption(o =>
+          o.setName("group_id").setDescription("Roblox group ID.").setRequired(true)
+        )
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName("list")
+        .setDescription("List monitored Roblox groups.")
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName("check")
+        .setDescription("Run a monitor poll right now.")
     )
 ].map(c => c.toJSON());
 
@@ -213,6 +245,131 @@ async function initializeDatabase() {
     ALTER TABLE cid_tickets
     ADD COLUMN IF NOT EXISTS close_reason TEXT
   `);
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS roblox_group_monitors (
+      group_id TEXT PRIMARY KEY,
+      group_name TEXT,
+      last_shout TEXT,
+      last_shout_poster TEXT,
+      last_member_count INTEGER,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  const envGroups = (process.env.ROBLOX_GROUP_IDS || "")
+    .split(",")
+    .map(g => g.trim())
+    .filter(Boolean);
+
+  for (const groupId of envGroups) {
+    await db.query(
+      `INSERT INTO roblox_group_monitors (group_id)
+       VALUES ($1)
+       ON CONFLICT (group_id) DO NOTHING`,
+      [groupId]
+    );
+  }
+}
+
+// ==================================================
+// ROBLOX GROUP MONITOR
+// ==================================================
+
+let monitorInterval = null;
+let monitorRunning = false;
+
+async function pollRobloxGroups({ forceAlert = false } = {}) {
+  if (monitorRunning) return;
+  monitorRunning = true;
+
+  try {
+    if (!MONITOR_CHANNEL_ID) return;
+
+    const channel = await client.channels.fetch(MONITOR_CHANNEL_ID).catch(() => null);
+    if (!channel) return;
+
+    const rowsRes = await db.query("SELECT * FROM roblox_group_monitors ORDER BY group_id ASC");
+    const monitors = rowsRes.rows;
+    if (!monitors.length) return;
+
+    for (const row of monitors) {
+      const res = await fetch(`https://groups.roblox.com/v1/groups/${row.group_id}`);
+      if (!res.ok) continue;
+
+      const data = await res.json();
+      const groupName = data.name || row.group_id;
+      const shoutBody = data.shout?.body || null;
+      const shoutPoster = data.shout?.poster?.username || "Unknown";
+      const memberCount = typeof data.memberCount === "number" ? data.memberCount : null;
+
+      const isFirstRun = row.last_member_count === null && row.last_shout === null && row.group_name === null;
+
+      if (!isFirstRun) {
+        if (shoutBody !== row.last_shout) {
+          await channel.send({
+            embeds: [
+              makeEmbed({
+                title: "Roblox Group Shout Updated",
+                description: shoutBody ? `> ${shoutBody}` : "*Shout cleared*",
+                fields: [
+                  { name: "Group", value: `${groupName} (${row.group_id})`, inline: true },
+                  { name: "Posted By", value: shoutPoster, inline: true }
+                ],
+                color: COLORS.WARN
+              })
+            ]
+          });
+        }
+
+        if (
+          memberCount !== null &&
+          row.last_member_count !== null &&
+          memberCount !== row.last_member_count
+        ) {
+          const diff = memberCount - row.last_member_count;
+          const sign = diff > 0 ? `+${diff}` : `${diff}`;
+          await channel.send({
+            embeds: [
+              makeEmbed({
+                title: "Roblox Group Member Shift",
+                description: `**${groupName}** went from **${row.last_member_count}** to **${memberCount}** (${sign})`,
+                color: diff > 0 ? COLORS.SUCCESS : COLORS.CLOSED
+              })
+            ]
+          });
+        }
+      } else if (forceAlert) {
+        await channel.send({
+          embeds: [
+            makeEmbed({
+              title: "Roblox Group Baseline Recorded",
+              description: `Now tracking **${groupName}** (${row.group_id}).`,
+              fields: [
+                { name: "Members", value: `${memberCount ?? "Unknown"}`, inline: true },
+                { name: "Shout", value: shoutBody || "*None*", inline: false }
+              ]
+            })
+          ]
+        });
+      }
+
+      await db.query(
+        `UPDATE roblox_group_monitors
+         SET group_name = $2,
+             last_shout = $3,
+             last_shout_poster = $4,
+             last_member_count = $5,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE group_id = $1`,
+        [row.group_id, groupName, shoutBody, shoutPoster, memberCount]
+      );
+    }
+  } catch (err) {
+    console.error("Roblox monitor error:", err);
+  } finally {
+    monitorRunning = false;
+  }
 }
 
 // ==================================================
@@ -559,7 +716,12 @@ client.once(Events.ClientReady, async readyClient => {
       await getCategories(guild);
     }
 
-    console.log("CID bot ready (global duplicates cleared, guild commands synced).");
+    if (!monitorInterval) {
+      monitorInterval = setInterval(() => pollRobloxGroups(), MONITOR_POLL_MS);
+      pollRobloxGroups();
+    }
+
+    console.log("CID bot ready (global duplicates cleared, guild commands synced, monitor active).");
   } catch (err) {
     console.error("Startup error:", err);
   }
@@ -685,6 +847,90 @@ client.on(Events.InteractionCreate, async interaction => {
         embeds: [panelEmbed],
         components: [new ActionRowBuilder().addComponents(menu)]
       });
+    }
+
+    if (interaction.commandName === "monitor") {
+      if (!isCIDHQ(member)) {
+        return interaction.reply({
+          content: "You are not authorized to manage monitors.",
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      const sub = interaction.options.getSubcommand();
+
+      if (sub === "add") {
+        const groupId = interaction.options.getString("group_id").trim();
+        if (!/^\d+$/.test(groupId)) {
+          return interaction.reply({
+            content: "Provide a numeric Roblox group ID.",
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        await db.query(
+          `INSERT INTO roblox_group_monitors (group_id)
+           VALUES ($1)
+           ON CONFLICT (group_id) DO NOTHING`,
+          [groupId]
+        );
+
+        await pollRobloxGroups({ forceAlert: true });
+
+        return interaction.reply({
+          embeds: [
+            makeEmbed({
+              title: "Monitor Added",
+              description: `Now monitoring Roblox group **${groupId}**.`,
+              color: COLORS.SUCCESS
+            })
+          ],
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (sub === "remove") {
+        const groupId = interaction.options.getString("group_id").trim();
+        const res = await db.query(
+          "DELETE FROM roblox_group_monitors WHERE group_id = $1",
+          [groupId]
+        );
+
+        return interaction.reply({
+          content: res.rowCount
+            ? `Removed Roblox group **${groupId}** from monitoring.`
+            : `Group **${groupId}** was not in the monitor list.`,
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (sub === "list") {
+        const res = await db.query("SELECT * FROM roblox_group_monitors ORDER BY group_id ASC");
+        const listText = res.rows.length
+          ? res.rows
+              .map(r => `• **${r.group_name || "Pending"}** (\`${r.group_id}\`) — ${r.last_member_count ?? "?"} members`)
+              .join("\n")
+          : "*No Roblox groups are currently monitored.*";
+
+        return interaction.reply({
+          embeds: [
+            makeEmbed({
+              title: "Monitored Roblox Groups",
+              description: listText,
+              footer: MONITOR_CHANNEL_ID
+                ? `Alerts: #${MONITOR_CHANNEL_ID}`
+                : "Alerts: MONITOR_CHANNEL_ID not set"
+            })
+          ],
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (sub === "check") {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await pollRobloxGroups();
+        return interaction.editReply("Monitor poll completed.");
+      }
     }
 
     // Ticket-scoped slash commands
