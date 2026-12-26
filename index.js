@@ -15,6 +15,7 @@ const {
   TextInputBuilder,
   TextInputStyle,
   EmbedBuilder,
+  AttachmentBuilder,
   MessageFlags
 } = require("discord.js");
 
@@ -37,7 +38,11 @@ const MONITOR_CHANNEL_ID = process.env.MONITOR_CHANNEL_ID || null;
 const MONITOR_POLL_MS = 3 * 60 * 1000;
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds]
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
+  ]
 });
 
 const db = new Pool({
@@ -190,6 +195,23 @@ const commands = [
       o.setName("user").setDescription("Member to remove.").setRequired(true)
     ),
   new SlashCommandBuilder()
+    .setName("archive")
+    .setDescription("View archived CID ticket transcripts (CID HQ only).")
+    .addSubcommand(sub =>
+      sub.setName("list").setDescription("List recent closed tickets.")
+    )
+    .addSubcommand(sub =>
+      sub
+        .setName("view")
+        .setDescription("Pull up a closed ticket transcript by ID.")
+        .addIntegerOption(o =>
+          o.setName("id").setDescription("Ticket number (e.g. 12).").setRequired(true)
+        )
+    ),
+  new SlashCommandBuilder()
+    .setName("purge-categories")
+    .setDescription("Delete all CID ticket categories and their channels (CID HQ only)."),
+  new SlashCommandBuilder()
     .setName("monitor")
     .setDescription("Manage Roblox group monitoring.")
     .addSubcommand(sub =>
@@ -235,6 +257,7 @@ async function initializeDatabase() {
       assigned_to TEXT,
       claimed_by TEXT,
       close_reason TEXT,
+      transcript TEXT,
       status TEXT NOT NULL DEFAULT 'open',
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       closed_at TIMESTAMP
@@ -244,6 +267,11 @@ async function initializeDatabase() {
   await db.query(`
     ALTER TABLE cid_tickets
     ADD COLUMN IF NOT EXISTS close_reason TEXT
+  `);
+
+  await db.query(`
+    ALTER TABLE cid_tickets
+    ADD COLUMN IF NOT EXISTS transcript TEXT
   `);
 
   await db.query(`
@@ -270,6 +298,37 @@ async function initializeDatabase() {
       [groupId]
     );
   }
+}
+
+// ==================================================
+// TRANSCRIPT BUILDER
+// ==================================================
+
+async function buildTranscript(channel) {
+  let lastId;
+  const messages = [];
+
+  while (true) {
+    const batch = await channel.messages.fetch({ limit: 100, before: lastId });
+    if (!batch.size) break;
+    messages.push(...batch.values());
+    lastId = batch.last().id;
+    if (batch.size < 100) break;
+  }
+
+  messages.reverse();
+
+  return messages
+    .map(m => {
+      const time = m.createdAt.toISOString();
+      const author = m.author?.tag || "Unknown";
+      const content = m.content || "";
+      const attachments = m.attachments.size
+        ? ` [Attachments: ${[...m.attachments.values()].map(a => a.url).join(", ")}]`
+        : "";
+      return `[${time}] ${author}: ${content}${attachments}`;
+    })
+    .join("\n");
 }
 
 // ==================================================
@@ -303,7 +362,10 @@ async function pollRobloxGroups({ forceAlert = false } = {}) {
       const shoutPoster = data.shout?.poster?.username || "Unknown";
       const memberCount = typeof data.memberCount === "number" ? data.memberCount : null;
 
-      const isFirstRun = row.last_member_count === null && row.last_shout === null && row.group_name === null;
+      const isFirstRun =
+        row.last_member_count === null &&
+        row.last_shout === null &&
+        row.group_name === null;
 
       if (!isFirstRun) {
         if (shoutBody !== row.last_shout) {
@@ -538,39 +600,36 @@ async function closeTicket(interaction, member, ticket, reason = null) {
     });
   }
 
+  const channel = interaction.channel;
+  const transcript = await buildTranscript(channel).catch(() => "Transcript unavailable.");
+
   await db.query(
     `UPDATE cid_tickets
      SET status = 'closed',
          close_reason = $2,
+         transcript = $3,
          closed_at = CURRENT_TIMESTAMP
      WHERE channel_id = $1`,
-    [interaction.channelId, reason]
+    [interaction.channelId, reason, transcript]
   );
-
-  const channel = interaction.channel;
-  const nextName = channel.name.startsWith("closed-")
-    ? channel.name
-    : `closed-${channel.name}`.slice(0, 100);
-
-  await channel.setName(nextName);
-
-  const categories = await getCategories(interaction.guild);
-  await channel.setParent(categories["CLOSED TICKETS"].id);
-  await channel.permissionOverwrites.edit(ticket.opener_id, { SendMessages: false });
 
   const fields = [{ name: "Closed By", value: `${interaction.user}`, inline: true }];
   if (reason) fields.push({ name: "Reason", value: reason, inline: false });
 
-  return interaction.reply({
+  await interaction.reply({
     embeds: [
       makeEmbed({
-        title: "Ticket Closed",
-        description: "This ticket has been archived to **CLOSED TICKETS**.",
+        title: "Ticket Closed & Archived",
+        description: "Transcript saved to `/archive`. This channel will be deleted in 5 seconds.",
         fields,
         color: COLORS.CLOSED
       })
     ]
   });
+
+  setTimeout(() => {
+    channel.delete().catch(() => {});
+  }, 5000);
 }
 
 // ==================================================
@@ -848,6 +907,123 @@ client.on(Events.InteractionCreate, async interaction => {
       return interaction.reply({
         embeds: [panelEmbed],
         components: [new ActionRowBuilder().addComponents(menu)]
+      });
+    }
+
+    if (interaction.commandName === "archive") {
+      if (!isCIDHQ(member)) {
+        return interaction.reply({
+          content: "You are not authorized to access ticket archives.",
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      const sub = interaction.options.getSubcommand();
+
+      if (sub === "list") {
+        const res = await db.query(
+          `SELECT id, ticket_type, opener_id, close_reason, closed_at
+           FROM cid_tickets
+           WHERE status = 'closed'
+           ORDER BY closed_at DESC NULLS LAST, id DESC
+           LIMIT 20`
+        );
+
+        const desc = res.rows.length
+          ? res.rows
+              .map(r => {
+                const num = String(r.id).padStart(4, "0");
+                const reason = r.close_reason ? ` — *${r.close_reason.slice(0, 60)}*` : "";
+                return `• **#${num}** ${r.ticket_type} (<@${r.opener_id}>)${reason}`;
+              })
+              .join("\n")
+          : "*No archived tickets found.*";
+
+        return interaction.reply({
+          embeds: [makeEmbed({ title: "CID Ticket Archives", description: desc })],
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      if (sub === "view") {
+        const id = interaction.options.getInteger("id");
+        const res = await db.query(
+          `SELECT id, ticket_type, opener_id, close_reason, transcript, closed_at
+           FROM cid_tickets
+           WHERE id = $1 AND status = 'closed'`,
+          [id]
+        );
+
+        const row = res.rows[0];
+        if (!row) {
+          return interaction.reply({
+            content: `No closed ticket found with ID **#${String(id).padStart(4, "0")}**.`,
+            flags: MessageFlags.Ephemeral
+          });
+        }
+
+        const num = String(row.id).padStart(4, "0");
+        const file = new AttachmentBuilder(
+          Buffer.from(row.transcript || "No messages recorded.", "utf-8"),
+          { name: `ticket-${num}-transcript.txt` }
+        );
+
+        return interaction.reply({
+          embeds: [
+            makeEmbed({
+              title: `Archive — Ticket #${num}`,
+              fields: [
+                { name: "Type", value: row.ticket_type, inline: true },
+                { name: "Opened By", value: `<@${row.opener_id}>`, inline: true },
+                { name: "Close Reason", value: row.close_reason || "*None*", inline: false }
+              ]
+            })
+          ],
+          files: [file],
+          flags: MessageFlags.Ephemeral
+        });
+      }
+    }
+
+    if (interaction.commandName === "purge-categories") {
+      if (!isCIDHQ(member)) {
+        return interaction.reply({
+          content: "You are not authorized to purge ticket categories.",
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+      let deletedCategories = 0;
+      let deletedChannels = 0;
+
+      for (const name of CATEGORY_NAMES) {
+        const category = interaction.guild.channels.cache.find(
+          ch => ch.type === ChannelType.GuildCategory && ch.name === name
+        );
+        if (!category) continue;
+
+        const children = interaction.guild.channels.cache.filter(
+          ch => ch.parentId === category.id
+        );
+        for (const ch of children.values()) {
+          await ch.delete().catch(() => {});
+          deletedChannels++;
+        }
+
+        await category.delete().catch(() => {});
+        deletedCategories++;
+      }
+
+      return interaction.editReply({
+        embeds: [
+          makeEmbed({
+            title: "Categories Purged",
+            description: `Deleted **${deletedCategories}** categories and **${deletedChannels}** channels.`,
+            color: COLORS.SUCCESS
+          })
+        ]
       });
     }
 
