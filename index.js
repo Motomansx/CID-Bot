@@ -409,7 +409,7 @@ const isIODLeadership = member => hasRole(member, R.IOD_DC) || hasRole(member, R
 const isPRDStaff = member => hasRole(member, R.PRD_ONE) || hasRole(member, R.PRD_TWO);
 
 function getOfficeRoles(office) {
-  if (office === "IOD") return [R.IOD_DC, R.IOD_STAFF, R.OCI_HICOM];
+  if (office === "IOD") return [R.IOD_DC, R.IOD_STAFF];
   if (office === "PRD") return [R.PRD_ONE, R.PRD_TWO];
   return [];
 }
@@ -419,7 +419,7 @@ function getTicketPing(office) {
     return `<@&${R.PRD_ONE}> <@&${R.PRD_TWO}>`;
   }
   if (office === "IOD") {
-    return `<@&${R.CID_HQ}> <@&${R.IOD_STAFF}> <@&${R.OCI_HICOM}>`;
+    return `<@&${R.IOD_DC}> <@&${R.IOD_STAFF}>`;
   }
   return `<@&${R.CID_HQ}>`;
 }
@@ -427,6 +427,9 @@ function getTicketPing(office) {
 function getAllowedMentionRoles(office) {
   if (office === "PRD") {
     return [R.PRD_ONE, R.PRD_TWO];
+  }
+  if (office === "IOD") {
+    return [R.IOD_DC, R.IOD_STAFF];
   }
   return [R.CID_HQ, ...getOfficeRoles(office)];
 }
@@ -657,7 +660,6 @@ async function createTicket(interaction, typeKey) {
         "*An allegation does not establish guilt. All submissions must be handled impartially and confidentially.*",
       fields: [
         { name: "Type", value: type.label, inline: true },
-        { name: "Office", value: type.office, inline: true },
         { name: "Opened By", value: `${interaction.user}`, inline: true }
       ],
       footer: "US Army CID • Case Intake"
